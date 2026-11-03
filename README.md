@@ -21,7 +21,17 @@ npm run typecheck  # tsc --noEmit
 
 ## 配置
 
-「设置 → 插件 → dsh-zookeeper」，`servers` 是 JSON 字符串（`.volatile()`，改完即生效）：
+「设置 → 插件 → dsh-zookeeper」是 **PrettyZoo 原版风格的表单**（非 JSON 编辑）：
+
+- **左侧服务器列表**（对应 PrettyZoo 主界面 `serverListView`）：点击行进入编辑，
+  ☆/★ 切换默认服务器，「＋ 新增」新建，「↻」重新读取；
+- **右侧表单**（对应 PrettyZoo `ServerView`）：`zookeeper host : port`、`server alias`、
+  连接鉴权（可选 `digest:user:password`）、ACL 预设（每行一条）、
+  `Connection Config` 开关展开高级连接参数（connection timeout / session timeout /
+  max retries / retry interval time）；
+- **保存 / 连接测试 / 删除** 按钮：连接测试用当前 host:port 内联试连并列出根路径。
+
+存储上 `servers` 仍是 JSON 字符串（`.volatile()`，改完即生效），表单负责序列化/反序列化：
 
 ```json
 [
@@ -113,6 +123,10 @@ npm run typecheck  # tsc --noEmit
 
 ## 已知边界
 
+- 配置保存依赖 dsh 的 `configForms` 服务（设置页同款写通道）：通道**每次读写现探测**，
+  配置镜像异步就绪前会先等待；若 dsh 版本过旧没有该服务，面板配置**只读**，
+  保存会给出可读诊断（列出镜像里已知的命名空间），此时改宿主 profile 的 `cordis.patch.yml`；
+- 通过 RPC 退路读取时 `servers` 是**脱敏快照**（auth 密码显示为掩码），状态栏会提示；
 - 数据预览超过 512KB 截断（`truncated: true`），全量取数请用工具/shell；
 - 搜索遍历上限 5000 节点（`truncated: true` 标记）；
 - 4lw 需要服务端放开 `4lw.commands.whitelist`；

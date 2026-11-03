@@ -173,10 +173,92 @@ interface GetResult {
   truncated: boolean
 }
 
+/* ── 服务器草稿模型（字段对齐 PrettyZoo `ServerConfigurationVO`） ────────── */
+
+/** 高级连接参数（PrettyZoo `ConnectionConfigurationVO`）。 */
+interface ConnectionDraft {
+  maxRetries: number
+  retryIntervalTime: number
+  connectionTimeout: number
+  sessionTimeout: number
+}
+
+/** 表单里的一台服务器（PrettyZoo ServerView 的可编辑全集，去掉 SSH 隧道）。 */
+interface ServerDraft {
+  id: string
+  host: string
+  port: number
+  alias: string
+  auth: string
+  aclList: string[]
+  enableConnectionAdvanceConfiguration: boolean
+  connectionConfiguration: ConnectionDraft
+}
+
+/** PrettyZoo `ConnectionConfiguration` 的默认值。 */
+const DEFAULT_CONNECTION: ConnectionDraft = {
+  maxRetries: 3,
+  retryIntervalTime: 1000,
+  connectionTimeout: 3000,
+  sessionTimeout: 30000,
+}
+
+/** 新服务器的临时 id（保存后宿主侧 parseServers 也会兜底去重）。 */
+function newDraftId(): string {
+  return `srv-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 7)}`
+}
+
+function asFiniteInt(v: unknown, fallback: number): number {
+  const n = typeof v === 'number' ? v : typeof v === 'string' && v.trim() !== '' ? Number(v) : NaN
+  return Number.isInteger(n) ? n : fallback
+}
+
+/** settings 里的一行 JSON → 表单草稿（坏行返回 null 由调用方过滤）。 */
+function draftFrom(raw: unknown): ServerDraft | null {
+  if (!raw || typeof raw !== 'object') return null
+  const row = raw as Record<string, unknown>
+  const host = typeof row.host === 'string' ? row.host.trim() : ''
+  if (!host) return null
+  const port = asFiniteInt(row.port, 2181)
+  const adv = row.connectionConfiguration as Record<string, unknown> | undefined
+  const aclList = Array.isArray(row.aclList)
+    ? row.aclList.filter((x): x is string => typeof x === 'string')
+    : []
+  return {
+    id: typeof row.id === 'string' && row.id.trim() ? row.id.trim() : `${host}-${port}`.replace(/[^\w.-]+/g, '-'),
+    host,
+    port,
+    alias: typeof row.alias === 'string' ? row.alias : '',
+    auth: typeof row.auth === 'string' ? row.auth : '',
+    aclList,
+    enableConnectionAdvanceConfiguration: row.enableConnectionAdvanceConfiguration === true,
+    connectionConfiguration: {
+      maxRetries: asFiniteInt(adv?.maxRetries, DEFAULT_CONNECTION.maxRetries),
+      retryIntervalTime: asFiniteInt(adv?.retryIntervalTime, DEFAULT_CONNECTION.retryIntervalTime),
+      connectionTimeout: asFiniteInt(adv?.connectionTimeout, DEFAULT_CONNECTION.connectionTimeout),
+      sessionTimeout: asFiniteInt(adv?.sessionTimeout, DEFAULT_CONNECTION.sessionTimeout),
+    },
+  }
+}
+
+/** 表单草稿 → settings `servers` 数组的一行（只写有值的可选字段）。 */
+function draftToRow(d: ServerDraft): Record<string, unknown> {
+  const row: Record<string, unknown> = { id: d.id, host: d.host, port: d.port }
+  if (d.alias) row.alias = d.alias
+  if (d.auth) row.auth = d.auth
+  if (d.aclList.length) row.aclList = d.aclList
+  if (d.enableConnectionAdvanceConfiguration) {
+    row.enableConnectionAdvanceConfiguration = true
+    row.connectionConfiguration = { ...d.connectionConfiguration }
+  }
+  return row
+}
+
 /* ── 配置读写通道 ──────────────────────────────────────────────────────── */
 
 interface SettingsChannel {
-  read(): Promise<{ servers?: string; defaultServer?: string }>
+  /** `via` 标记本次读的来源：rpc 退路是脱敏快照（auth 密码为掩码）。 */
+  read(): Promise<{ servers?: string; defaultServer?: string; via?: 'configForms' | 'rpc' }>
   write(patch: Record<string, unknown>): Promise<void>
 }
 
@@ -187,6 +269,8 @@ function rpcSettingsChannel(conn: any): SettingsChannel | undefined {
     read: async () => {
       const value = (await callRpc(conn, 'servers', {})) as ServersResult
       return {
+        // 宿主 servers 端点会把 auth 密码脱敏成掩码，回写前要靠 via 提示用户
+        via: 'rpc' as const,
         servers: JSON.stringify(value.servers ?? [], null, 2),
         defaultServer: value.defaultServer ?? '',
       }
@@ -251,7 +335,7 @@ function configFormsChannel(ctx: any): SettingsChannel | undefined {
       const value = snap.value ?? {}
       let servers = value.servers
       if (Array.isArray(servers)) servers = JSON.stringify(servers, null, 2)
-      return { servers: String(servers ?? '[]'), defaultServer: String(value.defaultServer ?? '') }
+      return { via: 'configForms' as const, servers: String(servers ?? '[]'), defaultServer: String(value.defaultServer ?? '') }
     },
     write: async (patch) => {
       const snap = await waitReady()
@@ -264,8 +348,81 @@ function configFormsChannel(ctx: any): SettingsChannel | undefined {
   }
 }
 
-function createChannel(ctx: any, conn: any): SettingsChannel | undefined {
-  return configFormsChannel(ctx) ?? rpcSettingsChannel(conn)
+/** 宿主是否提供了 configForms 服务（没有就别白等镜像）。 */
+function hasConfigForms(ctx: any): boolean {
+  const forms = service(ctx, 'configForms')
+  return !!forms && typeof forms.get === 'function'
+}
+
+/**
+ * 等配置镜像把本插件命名空间填进来（最多 timeoutMs）。
+ *
+ * 镜像是异步拉取的：设置页首次 describe 后才填 `view.namespaces`，
+ * 插件 apply 时多半还没就绪。dsh-hdfs / wecom 的教训——
+ * 启动期探测失败即永久降级，会让面板永远失去写能力（保存必报
+ * 「当前 dsh 未提供 settings 表单服务」）。
+ */
+async function waitForConfigForms(ctx: any, timeoutMs: number): Promise<SettingsChannel | undefined> {
+  const deadline = Date.now() + timeoutMs
+  for (;;) {
+    const channel = configFormsChannel(ctx)
+    if (channel) return channel
+    if (Date.now() >= deadline) return undefined
+    await new Promise((resolve) => setTimeout(resolve, 250))
+  }
+}
+
+/** 写失败时的可读诊断：区分「服务不存在」与「镜像里没有本插件命名空间」。 */
+function writeBlockedReason(ctx: any): string {
+  const base = '当前 dsh 未提供 settings 表单服务（configForms），面板无法保存配置'
+  const forms = service(ctx, 'configForms')
+  if (!forms || typeof forms.get !== 'function') {
+    return `${base}：宿主缺少 configForms 服务，请升级 dsh，或直接改宿主 profile 的 cordis.patch.yml`
+  }
+  try {
+    const mirror = typeof forms.describe === 'function' ? forms.describe() : undefined
+    const rows = mirror?.getSnapshot?.()?.view?.namespaces
+    if (Array.isArray(rows)) {
+      const known = rows.map((r: any) => r?.ns).filter(Boolean).join(', ') || '(空)'
+      return `${base}：配置镜像里没有命名空间「${SETTINGS_NS}」（已知: ${known}）。请到「设置 → 插件」确认 dsh-zookeeper 已启用后重试`
+    }
+    return `${base}：配置镜像尚未就绪，请打开一次「设置」页后重试`
+  } catch (err) {
+    return `${base}：${err instanceof Error ? err.message : String(err)}`
+  }
+}
+
+/**
+ * 运行时择优建通道：**每次读写都重新探测** `configForms`（dsh-hdfs 同款）。
+ *
+ * 不在 apply 时定死通道——镜像异步就绪，启动期的探测结论会过期；
+ * 写路径在退化到只读 RPC 前会先等镜像就绪，避免「明明能存却报未提供服务」。
+ */
+function createChannel(ctx: any, conn: any): SettingsChannel {
+  const fallback = (): SettingsChannel | undefined => rpcSettingsChannel(conn)
+  /** 首次读是否已经等过镜像（避免每次读面板都付等待成本）。 */
+  let readWaited = false
+
+  return {
+    read: async () => {
+      if (hasConfigForms(ctx)) {
+        // 首次读给镜像一个就绪窗口（之后不再等）
+        const channel = readWaited ? configFormsChannel(ctx) : await waitForConfigForms(ctx, 2000)
+        if (channel) {
+          readWaited = true
+          return channel.read()
+        }
+      }
+      const channel = fallback()
+      if (!channel) throw new Error('没有可用的配置读写通道（configForms / RPC 均不可用）')
+      return channel.read()
+    },
+    write: async (patch) => {
+      const channel = hasConfigForms(ctx) ? await waitForConfigForms(ctx, 5000) : undefined
+      if (!channel) throw new Error(writeBlockedReason(ctx))
+      return channel.write(patch)
+    },
+  }
 }
 
 /* ── 面板 ─────────────────────────────────────────────────────────────── */
@@ -848,75 +1005,319 @@ function buildPanel(channel: SettingsChannel | undefined, conn: any): PanelHandl
     }
   }
 
-  /* ── 配置区 ── */
-  const configServers = el('textarea', {
-    placeholder: '[{"id":"local","host":"127.0.0.1","port":2181,"alias":"local"}]',
-    style: 'width:100%;min-height:180px;box-sizing:border-box;padding:8px;font-size:12px;' +
+  /* ── 配置区（PrettyZoo「Server View」表单；存储仍是 settings 的 servers JSON 字符串） ── */
+
+  let cfgDrafts: ServerDraft[] = []
+  let cfgEdit = -1 // -1 = 新增模式
+  let cfgDefault = ''
+
+  const cfgStatus = el('div', { style: 'font-size:11px;min-height:16px;color:var(--muted,#6a737d);' })
+
+  function cfgSetStatus(text: string, tone: 'muted' | 'warn' | 'ok' = 'muted'): void {
+    cfgStatus.textContent = text
+    cfgStatus.style.color = tone === 'ok' ? '#2da44e' : tone === 'warn' ? '#d29922' : 'var(--muted,#6a737d)'
+  }
+
+  function cfgBtn(label: string, title: string, onClick: () => void, primary = false): HTMLButtonElement {
+    const b = el('button', {
+      textContent: label,
+      title,
+      style: 'padding:5px 14px;font-size:12px;cursor:pointer;border-radius:6px;white-space:nowrap;' +
+        'border:1px solid rgba(127,127,127,.35);' +
+        (primary ? 'background:#1f6feb;color:#fff;border-color:#1f6feb;' : 'background:var(--bg,#fff);color:inherit;'),
+    })
+    b.addEventListener('click', onClick)
+    return b
+  }
+
+  const cfgField = (placeholder: string, extra = ''): HTMLInputElement =>
+    el('input', {
+      placeholder,
+      style: 'padding:5px 8px;font-size:12px;border:1px solid rgba(127,127,127,.35);border-radius:6px;' +
+        'background:var(--bg,#fff);color:inherit;font-family:inherit;box-sizing:border-box;' + extra,
+    }) as HTMLInputElement
+
+  /* 表单字段（对应 PrettyZoo ServerView 的 zkHost / zkPort / zkAlias / aclTextArea /
+     connectionConfigCheckbox + Connection Config 四个输入） */
+  const fHost = cfgField('zookeeper host', 'flex:1;min-width:120px;')
+  const fPort = cfgField('port', 'width:84px;')
+  fPort.type = 'number'
+  fPort.min = '1'
+  fPort.max = '65535'
+  const fAlias = cfgField('server alias', 'flex:1;min-width:120px;')
+  const fAuth = cfgField('连接鉴权（可选）：digest:user:password', 'flex:1;min-width:120px;')
+  const fAcl = el('textarea', {
+    placeholder: 'ACL 预设，每行一条，如 world:anyone:crdwa（创建节点时使用，可空）',
+    style: 'flex:1;min-width:120px;min-height:72px;box-sizing:border-box;padding:6px;font-size:12px;' +
       'border:1px solid rgba(127,127,127,.35);border-radius:6px;font-family:ui-monospace,Consolas,monospace;' +
       'background:var(--bg,#fff);color:inherit;resize:vertical;',
   }) as HTMLTextAreaElement
-  const configDefault = el('input', {
-    placeholder: '默认服务器 id，留空取列表第一个',
-    style: 'flex:1;padding:4px 8px;font-size:12px;border:1px solid rgba(127,127,127,.35);border-radius:6px;',
-  }) as HTMLInputElement
-  const configStatus = el('div', { style: 'font-size:11px;min-height:16px;' })
+  const fAdv = el('input', { type: 'checkbox' }) as HTMLInputElement
+  const fConnTimeout = cfgField('3000', 'width:120px;')
+  const fSessionTimeout = cfgField('30000', 'width:120px;')
+  const fMaxRetries = cfgField('3', 'width:120px;')
+  const fRetryInterval = cfgField('1000', 'width:120px;')
+  for (const n of [fConnTimeout, fSessionTimeout, fMaxRetries, fRetryInterval]) {
+    n.type = 'number'
+    n.min = '0'
+  }
 
-  function validateServersJson(): { ok: boolean; message: string } {
-    const text = configServers.value.trim()
-    if (!text) return { ok: true, message: '（空列表）' }
-    let parsed: unknown
-    try {
-      parsed = JSON.parse(text)
-    } catch (err) {
-      return { ok: false, message: `JSON 解析失败: ${err instanceof Error ? err.message : String(err)}` }
+  /** 表单字段行：右侧标签 + 字段（GridPane 单列布局的轻量等价物）。 */
+  const cfgRow = (label: string, ...fields: HTMLElement[]): HTMLElement =>
+    el('div', { style: 'display:flex;gap:8px;align-items:center;' }, [
+      el('span', {
+        textContent: label,
+        style: 'flex:0 0 96px;width:96px;text-align:right;font-size:11px;color:var(--muted,#6a737d);',
+      }),
+      ...fields,
+    ])
+
+  const cfgAdvBox = el('div', {
+    style: 'display:none;flex-direction:column;gap:8px;border:1px solid rgba(127,127,127,.3);' +
+      'border-radius:8px;padding:10px 12px;background:rgba(127,127,127,.05);',
+  }, [
+    cfgRow('连接超时 ms', fConnTimeout),
+    cfgRow('会话超时 ms', fSessionTimeout),
+    cfgRow('最大重试次数', fMaxRetries),
+    cfgRow('重试间隔 ms', fRetryInterval),
+  ])
+
+  /** 填表单：null = 新增（PrettyZoo 的 showNewServerView）。 */
+  function cfgFill(d: ServerDraft | null): void {
+    const c = d?.connectionConfiguration ?? DEFAULT_CONNECTION
+    fHost.value = d?.host ?? ''
+    fPort.value = String(d?.port ?? 2181)
+    fAlias.value = d?.alias ?? ''
+    fAuth.value = d?.auth ?? ''
+    fAcl.value = d?.aclList.join('\n') ?? ''
+    fAdv.checked = d?.enableConnectionAdvanceConfiguration ?? false
+    fConnTimeout.value = String(c.connectionTimeout)
+    fSessionTimeout.value = String(c.sessionTimeout)
+    fMaxRetries.value = String(c.maxRetries)
+    fRetryInterval.value = String(c.retryIntervalTime)
+    cfgAdvBox.style.display = fAdv.checked ? 'flex' : 'none'
+  }
+
+  fAdv.addEventListener('change', () => {
+    cfgAdvBox.style.display = fAdv.checked ? 'flex' : 'none'
+  })
+
+  /** 读表单 + 校验（镜像 PrettyZoo `baseValidateBeforeSave`，不含 SSH 分支）。 */
+  function cfgRead(): { ok: true; draft: ServerDraft } | { ok: false; message: string } {
+    const host = fHost.value.trim()
+    if (!host) return { ok: false, message: 'zookeeper host 不能为空' }
+    const port = Number(fPort.value)
+    if (!Number.isInteger(port) || port < 1 || port > 65535) {
+      return { ok: false, message: 'port 必须是 1–65535 的整数' }
     }
-    if (!Array.isArray(parsed)) return { ok: false, message: '必须是 JSON 数组' }
-    const bad = (parsed as unknown[]).findIndex(
-      (item) => !item || typeof item !== 'object' || typeof (item as any).host !== 'string' || !(item as any).host,
-    )
-    if (bad >= 0) return { ok: false, message: `第 ${bad + 1} 项缺少 host` }
-    return { ok: true, message: `校验通过：${parsed.length} 个服务器` }
+    const alias = fAlias.value.trim()
+    if (!alias) return { ok: false, message: 'server alias 不能为空' }
+    const auth = fAuth.value.trim()
+    if (auth && !auth.includes(':')) {
+      return { ok: false, message: 'auth 格式应为 scheme:credential（如 digest:user:password）' }
+    }
+    const aclList = fAcl.value.split('\n').map((s) => s.trim()).filter(Boolean)
+    const badAcl = aclList.find((a) => !a.includes(':'))
+    if (badAcl) return { ok: false, message: `ACL 格式应为 scheme:auth[:perms]，实际: ${badAcl}` }
+
+    let connectionConfiguration: ConnectionDraft = { ...DEFAULT_CONNECTION }
+    if (fAdv.checked) {
+      const specs: Array<[HTMLInputElement, string, keyof ConnectionDraft, number]> = [
+        [fConnTimeout, 'connection timeout', 'connectionTimeout', 1],
+        [fSessionTimeout, 'session timeout', 'sessionTimeout', 1],
+        [fMaxRetries, 'max retries', 'maxRetries', 0],
+        [fRetryInterval, 'retry interval time', 'retryIntervalTime', 1],
+      ]
+      const cfg: ConnectionDraft = { ...DEFAULT_CONNECTION }
+      for (const [input, label, key, min] of specs) {
+        const n = Number(input.value)
+        if (!Number.isInteger(n) || n < min) return { ok: false, message: `${label} 必须是 ≥ ${min} 的整数` }
+        cfg[key] = n
+      }
+      connectionConfiguration = cfg
+    }
+
+    const existing = cfgEdit >= 0 ? cfgDrafts[cfgEdit] : undefined
+    return {
+      ok: true,
+      draft: {
+        id: existing?.id ?? newDraftId(),
+        host,
+        port,
+        alias,
+        auth,
+        aclList,
+        enableConnectionAdvanceConfiguration: fAdv.checked,
+        connectionConfiguration,
+      },
+    }
+  }
+
+  /** 左侧服务器列表（PrettyZoo 主界面的 serverListView）。 */
+  function cfgRenderList(): void {
+    cfgList.replaceChildren()
+    if (cfgDrafts.length === 0) {
+      cfgList.append(el('div', {
+        textContent: '（暂无服务器，点「＋ 新增」）',
+        style: 'padding:10px;color:var(--muted,#6a737d);font-size:11px;',
+      }))
+      return
+    }
+    cfgDrafts.forEach((d, i) => {
+      const isDefault = d.id === cfgDefault
+      const star = el('span', {
+        textContent: isDefault ? '★' : '☆',
+        title: '设为默认服务器',
+        style: `cursor:pointer;width:16px;text-align:center;user-select:none;font-size:13px;color:${isDefault ? '#e3b341' : 'var(--muted,#6a737d)'};`,
+      })
+      star.addEventListener('click', (ev) => {
+        ev.stopPropagation()
+        cfgDefault = d.id
+        void cfgPersist(`已设默认服务器：${d.alias || d.id}`).then((ok) => {
+          if (ok) cfgRenderList()
+        })
+      })
+      const name = el('span', {
+        textContent: d.alias || d.id,
+        style: 'font-weight:600;font-size:12px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;',
+      })
+      const addr = el('span', {
+        textContent: `${d.host}:${d.port}`,
+        style: 'color:var(--muted,#6a737d);font-size:10px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;',
+      })
+      const row = el('div', {
+        style: 'display:flex;align-items:center;gap:6px;padding:5px 8px;cursor:pointer;border-radius:6px;' +
+          (i === cfgEdit ? 'background:rgba(31,111,235,.14);' : ''),
+      }, [star, el('div', { style: 'flex:1;min-width:0;display:flex;flex-direction:column;' }, [name, addr])])
+      row.addEventListener('mouseenter', () => {
+        if (i !== cfgEdit) row.style.background = 'rgba(127,127,127,.08)'
+      })
+      row.addEventListener('mouseleave', () => {
+        if (i !== cfgEdit) row.style.background = ''
+      })
+      row.addEventListener('click', () => {
+        cfgEdit = i
+        cfgFill(cfgDrafts[i])
+        cfgRenderList()
+        cfgSetStatus(`正在编辑：${cfgDrafts[i].alias || cfgDrafts[i].id}`)
+      })
+      cfgList.append(row)
+    })
+  }
+
+  /** 落盘：整表序列化回 settings 的 servers JSON 字符串（volatile 热更新）。 */
+  async function cfgPersist(successMessage: string): Promise<boolean> {
+    if (!channel) {
+      cfgSetStatus('当前 dsh 未提供配置服务，无法保存', 'warn')
+      return false
+    }
+    try {
+      await channel.write({
+        servers: JSON.stringify(cfgDrafts.map(draftToRow)),
+        defaultServer: cfgDefault,
+      })
+      cfgSetStatus(successMessage, 'ok')
+      await loadServers(cfgDefault)
+      return true
+    } catch (err) {
+      cfgSetStatus(err instanceof Error ? err.message : String(err), 'warn')
+      return false
+    }
+  }
+
+  async function cfgSave(): Promise<void> {
+    const read = cfgRead()
+    if (!read.ok) {
+      cfgSetStatus(read.message, 'warn')
+      return
+    }
+    if (cfgEdit >= 0) cfgDrafts[cfgEdit] = read.draft
+    else {
+      cfgDrafts.push(read.draft)
+      cfgEdit = cfgDrafts.length - 1
+    }
+    if (!cfgDefault || !cfgDrafts.some((d) => d.id === cfgDefault)) cfgDefault = cfgDrafts[0].id
+    if (await cfgPersist(`已保存 ${cfgDrafts.length} 个服务器（volatile 热更新，无需重启）`)) cfgRenderList()
+  }
+
+  async function cfgDelete(): Promise<void> {
+    if (cfgEdit < 0 || !cfgDrafts[cfgEdit]) {
+      cfgFill(null)
+      cfgRenderList()
+      return
+    }
+    const target = cfgDrafts[cfgEdit]
+    if (!window.confirm(`确定删除服务器 ${target.alias || target.id}（${target.host}:${target.port}）？`)) return
+    cfgDrafts.splice(cfgEdit, 1)
+    if (cfgDefault === target.id) cfgDefault = cfgDrafts[0]?.id ?? ''
+    cfgEdit = cfgDrafts.length > 0 ? 0 : -1
+    cfgFill(cfgEdit >= 0 ? cfgDrafts[cfgEdit] : null)
+    cfgRenderList()
+    await cfgPersist(`已删除 ${target.alias || target.id}`)
+  }
+
+  /** 连接测试：用表单里的 host:port 内联试连（不依赖已保存配置）。 */
+  async function cfgTest(): Promise<void> {
+    const host = fHost.value.trim()
+    const port = Number(fPort.value)
+    if (!host || !Number.isInteger(port) || port < 1 || port > 65535) {
+      cfgSetStatus('请先填写合法的 host / port 再测试连接', 'warn')
+      return
+    }
+    cfgSetStatus(`正在连接 ${host}:${port} …`)
+    try {
+      const result = (await callRpc(conn, 'list', { path: '/', host, port })) as ListResult
+      const count = Array.isArray(result?.children) ? result.children.length : 0
+      cfgSetStatus(`连接成功 ${host}:${port}（根路径 ${count} 个子节点）`, 'ok')
+    } catch (err) {
+      cfgSetStatus(`连接失败：${err instanceof Error ? err.message : String(err)}`, 'warn')
+    }
   }
 
   async function loadConfigForm(): Promise<void> {
     if (!channel) {
-      configStatus.textContent = '当前 dsh 未提供配置服务'
-      configStatus.style.color = '#d29922'
+      cfgSetStatus('当前 dsh 未提供配置服务', 'warn')
       return
     }
     try {
       const value = await channel.read()
-      configServers.value = value.servers ?? '[]'
-      configDefault.value = value.defaultServer ?? ''
-      const check = validateServersJson()
-      configStatus.textContent = check.message
-      configStatus.style.color = check.ok ? 'var(--muted,#6a737d)' : '#d29922'
+      let parsed: unknown
+      try {
+        parsed = JSON.parse(value.servers ?? '[]')
+      } catch (err) {
+        cfgDrafts = []
+        cfgEdit = -1
+        cfgRenderList()
+        cfgSetStatus(`servers 解析失败：${err instanceof Error ? err.message : String(err)}（修正后点保存覆盖）`, 'warn')
+        return
+      }
+      if (!Array.isArray(parsed)) {
+        cfgDrafts = []
+        cfgEdit = -1
+        cfgRenderList()
+        cfgSetStatus('servers 必须是 JSON 数组', 'warn')
+        return
+      }
+      cfgDrafts = parsed.map(draftFrom).filter((d): d is ServerDraft => d !== null)
+      cfgDefault =
+        value.defaultServer && cfgDrafts.some((d) => d.id === value.defaultServer)
+          ? value.defaultServer
+          : (cfgDrafts[0]?.id ?? '')
+      cfgEdit = cfgDrafts.length > 0 ? 0 : -1
+      cfgFill(cfgEdit >= 0 ? cfgDrafts[cfgEdit] : null)
+      cfgRenderList()
+      if (value.via === 'rpc') {
+        // RPC 退路是脱敏快照（auth 密码为掩码），回写会把掩码存进配置
+        cfgSetStatus(
+          `已从只读快照加载 ${cfgDrafts.length} 个服务器（auth 显示为掩码）。` +
+            '保存前请稍候配置镜像就绪，或确认 auth 无误后再保存',
+          'warn',
+        )
+      } else {
+        cfgSetStatus(`已加载 ${cfgDrafts.length} 个服务器配置`)
+      }
     } catch (err) {
-      configStatus.textContent = err instanceof Error ? err.message : String(err)
-      configStatus.style.color = '#d29922'
-    }
-  }
-
-  async function saveConfigForm(): Promise<void> {
-    const check = validateServersJson()
-    if (!check.ok) {
-      configStatus.textContent = check.message
-      configStatus.style.color = '#d29922'
-      return
-    }
-    if (!channel) {
-      configStatus.textContent = '当前 dsh 未提供配置服务，无法保存'
-      configStatus.style.color = '#d29922'
-      return
-    }
-    try {
-      await channel.write({ servers: configServers.value, defaultServer: configDefault.value.trim() })
-      configStatus.textContent = '已保存（volatile 热更新，无需重启）'
-      configStatus.style.color = '#2da44e'
-      await loadServers(configDefault.value.trim())
-    } catch (err) {
-      configStatus.textContent = err instanceof Error ? err.message : String(err)
-      configStatus.style.color = '#d29922'
+      cfgSetStatus(err instanceof Error ? err.message : String(err), 'warn')
     }
   }
 
@@ -978,31 +1379,59 @@ function buildPanel(channel: SettingsChannel | undefined, conn: any): PanelHandl
     statusLine,
   ])
 
-  const saveBtn = btn('保存配置', '写回插件设置（volatile 热更新）', () => void saveConfigForm())
-  saveBtn.style.background = '#1f6feb'
-  saveBtn.style.color = '#fff'
-  saveBtn.style.borderColor = '#1f6feb'
-  const configSection = el('div', {
-    style: 'display:none;flex-direction:column;gap:8px;padding:12px;font-size:12px;flex:1;overflow:auto;',
+  /* ── 配置区组装（左：serverListView 列表；右：ServerView 表单） ── */
+  const cfgList = el('div', {
+    style: 'display:flex;flex-direction:column;gap:2px;overflow:auto;flex:1;min-height:0;',
+  })
+  const cfgListPane = el('div', {
+    style: 'flex:0 0 232px;max-width:232px;display:flex;flex-direction:column;gap:6px;' +
+      'border-right:1px solid rgba(127,127,127,.2);padding-right:10px;min-height:0;min-width:0;',
+  }, [
+    el('div', { style: 'display:flex;align-items:center;justify-content:space-between;gap:6px;' }, [
+      el('span', { textContent: '服务器', style: 'font-weight:600;font-size:12px;' }),
+      el('div', { style: 'display:flex;gap:4px;' }, [
+        cfgBtn('↻', '重新读取配置', () => void loadConfigForm()),
+        cfgBtn('＋ 新增', '新增服务器（填写右侧表单后保存）', () => {
+          cfgEdit = -1
+          cfgFill(null)
+          cfgRenderList()
+          cfgSetStatus('新增服务器：填写表单后点「保存」')
+        }),
+      ]),
+    ]),
+    cfgList,
+  ])
+
+  const cfgFormPane = el('div', {
+    style: 'flex:1;min-width:0;display:flex;flex-direction:column;gap:10px;overflow:auto;padding-left:4px;font-size:12px;',
   }, [
     el('div', {
-      textContent: 'ZooKeeper 服务器列表（JSON）——id / host / port 必填；可选 alias、auth("digest:user:pass")、aclList、enableConnectionAdvanceConfiguration、connectionConfiguration',
-      style: 'color:var(--muted,#6a737d);',
+      textContent: '服务器配置',
+      style: 'font-weight:600;font-size:13px;border-bottom:1px solid rgba(127,127,127,.2);padding-bottom:6px;',
     }),
-    configServers,
-    el('div', { style: 'display:flex;gap:8px;align-items:center;' }, [
-      el('span', { textContent: '默认服务器 id', style: 'white-space:nowrap;color:var(--muted,#6a737d);' }),
-      configDefault,
-      btn('校验 JSON', '只校验不保存', () => {
-        const check = validateServersJson()
-        configStatus.textContent = check.message
-        configStatus.style.color = check.ok ? 'var(--muted,#6a737d)' : '#d29922'
+    cfgRow('zookeeper host', fHost, el('span', { textContent: ':', style: 'color:var(--muted,#6a737d);' }), fPort),
+    cfgRow('server alias', fAlias),
+    cfgRow('连接鉴权', fAuth),
+    cfgRow('ACL 预设', fAcl),
+    el('div', { style: 'display:flex;gap:8px;align-items:center;padding-left:104px;' }, [
+      fAdv,
+      el('span', {
+        textContent: 'Connection Config（高级连接参数）',
+        style: 'font-size:11px;color:var(--muted,#6a737d);cursor:pointer;',
       }),
-      saveBtn,
     ]),
-    configStatus,
-    btn('重载表单', '重新读取当前配置', () => void loadConfigForm()),
+    cfgAdvBox,
+    el('div', { style: 'display:flex;gap:8px;justify-content:flex-end;padding-top:4px;' }, [
+      cfgBtn('保存', '保存当前表单（新增或更新该服务器）', () => void cfgSave(), true),
+      cfgBtn('连接测试', '用当前 host:port 试连并列出根路径', () => void cfgTest()),
+      cfgBtn('删除', '删除当前编辑的服务器', () => void cfgDelete()),
+    ]),
+    cfgStatus,
   ])
+
+  const configSection = el('div', {
+    style: 'display:none;flex-direction:row;gap:12px;padding:12px;font-size:12px;flex:1;min-height:0;overflow:hidden;',
+  }, [cfgListPane, cfgFormPane])
 
   const root = el('div', {
     id: `${PLUGIN_ID}-panel`,
@@ -1196,9 +1625,17 @@ function createSettingsComponent(React: any, handle: PanelHandle): any {
       // 设置页只放配置区（浏览是浮动面板）
       handle.setChrome('config')
       node.appendChild(handle.root)
+      // panel root 默认 display:none（浮动面板由侧边栏按钮切换显示），
+      // 挂进设置页后必须显式显示，否则设置页整块空白。
+      handle.root.style.display = 'flex'
       handle.root.style.position = 'static'
+      handle.root.style.left = 'auto'
+      handle.root.style.top = 'auto'
+      handle.root.style.right = 'auto'
+      handle.root.style.bottom = 'auto'
       handle.root.style.width = '100%'
       handle.root.style.height = 'auto'
+      handle.root.style.maxHeight = 'none'
       handle.root.style.border = 'none'
       handle.root.style.boxShadow = 'none'
       handle.root.style.borderRadius = '0'
