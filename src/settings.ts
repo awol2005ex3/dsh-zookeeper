@@ -55,7 +55,7 @@ export interface ZooSettings {
  * 插件 Config schema（dsh ≥ 0.1.7 配置载体）。
  * 只有 `.volatile()` 字段会进「设置 → 插件」表单并被允许热改。
  */
-export const ZooConfigSchema = z.object({
+export const ZooConfigSchema : z<any> = z.object({
   servers: z.string().default('[]').volatile().description(
     'ZooKeeper 服务器列表（JSON 数组）：' +
     '[{"id":"local","host":"127.0.0.1","port":2181,"alias":"local"}]。' +
